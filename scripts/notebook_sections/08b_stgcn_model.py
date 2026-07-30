@@ -1,19 +1,16 @@
 class Graph:
     """
-    Build spatial graph for 20-keypoint skeleton (17 COCO + 3 custom).
+    Build spatial graph for 17-keypoint COCO skeleton.
 
-    Custom keypoints:
-      17: club_head  (connected to both wrists)
-      18: club_tail  (connected to club_head)
-      19: ball       (connected to club_tail)
+    V3 uses standard COCO keypoints only (no custom golf keypoints).
     """
 
-    def __init__(self, layout='coco_golf', strategy='spatial'):
+    def __init__(self, layout='coco', strategy='spatial'):
         self.layout = layout
         self.strategy = strategy
-        self.num_nodes = 20
+        self.num_nodes = 17
 
-        # Self-loops + COCO edges + golf custom edges
+        # Self-loops + COCO skeleton edges
         self_loops = [(i, i) for i in range(self.num_nodes)]
         coco_edges = [
             # Face
@@ -28,10 +25,6 @@ class Graph:
             # Lower body
             (L_HIP, L_KNEE), (L_KNEE, L_ANKLE),
             (R_HIP, R_KNEE), (R_KNEE, R_ANKLE),
-            # Golf custom: wrists -> club -> ball
-            (L_WRIST, CLUB_HEAD), (R_WRIST, CLUB_HEAD),
-            (CLUB_HEAD, CLUB_TAIL),
-            (CLUB_TAIL, BALL),
         ]
 
         self.edge_list = self_loops + coco_edges
@@ -141,9 +134,9 @@ class STGCNBlock(nn.Module):
 
 class STGCNClassifier(nn.Module):
     """
-    ST-GCN for golf shot classification.
+    ST-GCN for golf shot classification (v3: 17 COCO keypoints).
 
-    Input:  (B, C=3, T=64, V=20)
+    Input:  (B, C=3, T=64, V=17)
     Output: (B, num_classes)
     """
 
@@ -158,7 +151,7 @@ class STGCNClassifier(nn.Module):
     ):
         super().__init__()
 
-        # Build skeleton graph
+        # Build skeleton graph (COCO only for v3)
         graph = Graph()
         A = graph.get_adjacency()
         self.register_buffer('A_base', A)

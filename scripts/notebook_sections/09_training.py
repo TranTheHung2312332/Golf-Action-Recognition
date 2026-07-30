@@ -1,3 +1,35 @@
+class FocalLoss(nn.Module):
+    """
+    Focal Loss for handling class imbalance and hard examples.
+    FL(p_t) = -alpha_t * (1 - p_t)^gamma * log(p_t)
+
+    Reference: Lin et al., "Focal Loss for Dense Object Detection" (2017)
+    """
+
+    def __init__(self, alpha=None, gamma=2.0, reduction='mean'):
+        super().__init__()
+        self.alpha = alpha  # class weights tensor (num_classes,)
+        self.gamma = gamma
+        self.reduction = reduction
+
+    def forward(self, inputs, targets):
+        ce_loss = F.cross_entropy(inputs, targets, reduction='none')
+        pt = torch.exp(-ce_loss)
+        focal_loss = (1 - pt) ** self.gamma * ce_loss
+
+        if self.alpha is not None:
+            if self.alpha.device != inputs.device:
+                self.alpha = self.alpha.to(inputs.device)
+            at = self.alpha.gather(0, targets)
+            focal_loss = at * focal_loss
+
+        if self.reduction == 'mean':
+            return focal_loss.mean()
+        elif self.reduction == 'sum':
+            return focal_loss.sum()
+        return focal_loss
+
+
 class EarlyStopping:
     """Early stopping with model checkpointing."""
 
@@ -118,12 +150,10 @@ def train_model(
     checkpoint_dir = Path(checkpoint_dir)
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
-    # Loss with optional class weights and label smoothing
+    # Focal Loss với class weights — tập trung vào hard examples
     if class_weights is not None:
         class_weights = class_weights.to(device)
-    criterion = nn.CrossEntropyLoss(
-        weight=class_weights, label_smoothing=LABEL_SMOOTHING
-    )
+    criterion = FocalLoss(alpha=class_weights, gamma=2.0)
 
     # Optimizer
     optimizer = torch.optim.AdamW(

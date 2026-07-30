@@ -2,7 +2,7 @@
 DATASET_ROOT = Path("/content/drive/MyDrive/datasets/golf_action_clf")
 VIDEO_DIR = DATASET_ROOT / "test"
 METADATA_CSV = DATASET_ROOT / "metadata" / "test_ds.csv"
-POSE_MODEL_PATH = DATASET_ROOT / "pose_tune" / "artifact" / "yolo26n_pose_v0" / "weights" / "best.pt"
+POSE_MODEL_PATH = DATASET_ROOT / "pose_tune" / "artifact" / "train_v3" / "yolo26n_pose_v3" / "weights" / "best.pt"
 
 ARTIFACT_DIR = DATASET_ROOT / "swing_putt_clf"
 ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
@@ -25,20 +25,20 @@ POST_CONTEXT = 0.5         # seconds after end_time
 
 # ===== Preprocessing Config =====
 FIXED_LENGTH = 64          # target number of frames
-NUM_KEYPOINTS = 20         # 17 COCO + 3 custom (club_head, club_tail, ball)
+NUM_KEYPOINTS = 17         # 17 COCO keypoints (v3 chỉ dùng COCO, không có custom KP)
 NUM_CHANNELS = 3           # x, y, confidence
 
 # ===== Training Config =====
 BATCH_SIZE = 32
-NUM_EPOCHS = 120
-EARLY_STOP_PATIENCE = 25
+NUM_EPOCHS = 150
+EARLY_STOP_PATIENCE = 30
 LR = 1e-3
 WEIGHT_DECAY = 1e-4
 LABEL_SMOOTHING = 0.1
-WARMUP_EPOCHS = 5
+WARMUP_EPOCHS = 10
 
 # ===== ST-GCN Config =====
-STGCN_LAYERS = [(3, 64), (64, 128), (128, 256)]  # (in_ch, out_ch)
+STGCN_LAYERS = [(3, 64), (64, 128), (128, 256), (256, 512)]  # (in_ch, out_ch) — 4 blocks
 STGCN_TEMPORAL_KERNEL = 9
 STGCN_DROPOUT = 0.3
 
@@ -58,10 +58,11 @@ L_WRIST, R_WRIST = 9, 10
 L_HIP, R_HIP = 11, 12
 L_KNEE, R_KNEE = 13, 14
 L_ANKLE, R_ANKLE = 15, 16
-CLUB_HEAD, CLUB_TAIL, BALL = 17, 18, 19
+# V3 chỉ dùng 17 COCO keypoints (không có custom KP cho gậy/bóng)
+# Giữ các tên biến cũ để tránh lỗi ở code tham chiếu
+CLUB_HEAD, CLUB_TAIL, BALL = 17, 18, 19  # deprecated, không dùng với v3
 
 BODY_KEYPOINTS = list(range(17))  # 0-16: COCO
-CUSTOM_KEYPOINTS = [CLUB_HEAD, CLUB_TAIL, BALL]  # 17-19
 
 CLASS_NAMES = ["swing", "putt"]
 NUM_CLASSES = len(CLASS_NAMES)

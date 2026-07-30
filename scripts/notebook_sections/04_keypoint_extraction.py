@@ -101,11 +101,9 @@ def extract_keypoint_sequence(
         kxy_full = result.keypoints.xy.cpu().numpy().astype(np.float32)
         kconf_full = result.keypoints.conf.cpu().numpy().astype(np.float32)
 
-        # Pad if model has fewer keypoints than expected
-        if kxy_full.shape[1] < num_keypoints:
-            pad_k = num_keypoints - kxy_full.shape[1]
-            kxy_full = np.pad(kxy_full, ((0, 0), (0, pad_k), (0, 0)), mode='constant')
-            kconf_full = np.pad(kconf_full, ((0, 0), (0, pad_k)), mode='constant')
+        # Lấy đúng num_keypoints (v3 output 17 KP, khớp với NUM_KEYPOINTS=17)
+        kxy_full = kxy_full[:, :num_keypoints, :]
+        kconf_full = kconf_full[:, :num_keypoints]
 
         # Select best person: prefer closest to previous box
         if len(boxes) == 1:

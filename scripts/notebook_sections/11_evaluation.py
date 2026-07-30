@@ -190,3 +190,80 @@ else:
     print("\nSummary:")
     display(summary_df)
     summary_df.to_csv(ARTIFACT_DIR / "model_comparison.csv", index=False)
+
+
+# ===== Ensemble LSTM + ST-GCN =====
+print("\n" + "="*60)
+print("ENSEMBLE: LSTM + ST-GCN")
+print("="*60)
+
+@torch.no_grad()
+def ensemble_predict(model1, model2, dataloader, device=DEVICE):
+    """Average softmax probabilities from LSTM and ST-GCN."""
+    model1.eval()
+    model2.eval()
+    all_preds, all_labels, all_probs = [], [], []
+
+    for batch in dataloader:
+        x_lstm = batch["keypoints_lstm"].to(device)
+        x_stgcn = batch["keypoints_stgcn"].to(device)
+        labels = batch["label"].to(device)
+
+        logits_lstm = model1(x_lstm)
+        logits_stgcn = model2(x_stgcn)
+
+        probs_lstm = F.softmax(logits_lstm, dim=1)
+        probs_stgcn = F.softmax(logits_stgcn, dim=1)
+        probs_ensemble = (probs_lstm + probs_stgcn) / 2.0
+
+        all_preds.extend(probs_ensemble.argmax(dim=1).cpu().numpy())
+        all_labels.extend(labels.cpu().numpy())
+        all_probs.extend(probs_ensemble.cpu().numpy())
+
+    return np.array(all_preds), np.array(all_labels), np.array(all_probs)
+
+
+# Gọi ensemble (LSTM = model1, ST-GCN = model2)
+ensemble_preds, ensemble_labels, ensemble_probs = ensemble_predict(
+    lstm_model, stgcn_model, val_loader
+)
+
+ensemble_acc = accuracy_score(ensemble_labels, ensemble_preds)
+ensemble_prec, ensemble_rec, ensemble_f1, _ = precision_recall_fscore_support(
+    ensemble_labels, ensemble_preds, average='macro', zero_division=0
+)
+ensemble_prec_per, ensemble_rec_per, ensemble_f1_per, ensemble_support = precision_recall_fscore_support(
+    ensemble_labels, ensemble_preds, average=None, zero_division=0
+)
+
+print(f"\nENSEMBLE (LSTM + ST-GCN):")
+print(f"  Accuracy:  {ensemble_acc:.4f}")
+print(f"  F1 (macro):{ensemble_f1:.4f}")
+print(f"\n  Per-class metrics:")
+for j, cls_name in enumerate(CLASS_NAMES):
+    print(f"    {cls_name:8s}: P={ensemble_prec_per[j]:.3f} R={ensemble_rec_per[j]:.3f} F1={ensemble_f1_per[j]:.3f} (n={ensemble_support[j]})")
+
+# Add ensemble to summary
+summary_rows.append({
+    'Model': 'ENSEMBLE',
+    'Params': count_parameters(lstm_model) + count_parameters(stgcn_model),
+    'Accuracy': ensemble_acc,
+    'F1 (macro)': ensemble_f1_per.mean(),
+    'F1 swing': ensemble_f1_per[0],
+    'F1 putt': ensemble_f1_per[1],
+    'Best epoch': '-',
+})
+
+# Ensemble confusion matrix
+fig_ens, ax_ens = plt.subplots(figsize=(6, 5))
+plot_confusion_matrix(ensemble_labels, ensemble_preds, CLASS_NAMES, 'ENSEMBLE Confusion Matrix', ax=ax_ens)
+ens_cm_path = ARTIFACT_DIR / "confusion_matrix_ensemble.png"
+fig_ens.savefig(ens_cm_path, dpi=150, bbox_inches='tight')
+plt.show()
+print(f"Saved ensemble confusion matrix: {ens_cm_path}")
+
+# Final summary with ensemble
+summary_df = pd.DataFrame(summary_rows)
+print("\nFinal Summary (with Ensemble):")
+display(summary_df)
+summary_df.to_csv(ARTIFACT_DIR / "model_comparison.csv", index=False)
