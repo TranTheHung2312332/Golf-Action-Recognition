@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+Ultralytics/
+outputs/
+cache/
+outputs_smoke*/
+cache_smoke/
+runtime/cache/*
+runtime/outputs/*
+!runtime/cache/.gitkeep
+!runtime/outputs/.gitkeep
+test_videos/

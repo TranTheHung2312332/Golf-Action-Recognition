@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "golf-action-pipeline"
+version = "0.1.0"
+description = "Production inference pipeline for golf stroke scene extraction and swing/putt classification"
+requires-python = ">=3.10,<3.14"
+dependencies = [
+  "numpy>=1.26,<3",
+  "opencv-python>=4.10,<5,!=4.13.0.90",
+  "lap>=0.5.12,<1",
+  "torch>=2.4,<3",
+  "ultralytics==8.4.96",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10"]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["golf_action*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
