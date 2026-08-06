@@ -35,14 +35,18 @@ class PipelineConfig:
     gate_window_length: int = 64
     gate_window_stride: int = 32
     gate_missing_confidence: float = 0.01
+    gate_velocity_mode: str = "robust_relative_central"
+    gate_position_median_window: int = 3
+    gate_scale_median_window: int = 5
     gate_batch_size: int = 48
-    direct_gate_threshold: float = 0.351
+    direct_gate_threshold: float = 0.49907925724983215
 
     strategy: Strategy = "score_fusion"
-    score_threshold: float = 0.90
-    pose_weight: float = 0.00
-    classifier_weight: float = 0.25
-    stroke_weight: float = 0.75
+    score_threshold: float = 0.80
+    pose_weight: float = 0.1875
+    classifier_weight: float = 0.5625
+    stroke_weight: float = 0.25
+    suppress_overlapping_candidates: bool = True
     device: str = "cuda:0"
     cache_enabled: bool = True
 
@@ -62,10 +66,10 @@ class PipelineConfig:
             )
         else:
             values.update(
-                score_threshold=0.90,
-                pose_weight=0.00,
-                classifier_weight=0.25,
-                stroke_weight=0.75,
+                score_threshold=0.80,
+                pose_weight=0.1875,
+                classifier_weight=0.5625,
+                stroke_weight=0.25,
             )
         return type(self)(**values)
 
@@ -76,6 +80,14 @@ class PipelineConfig:
             raise FileNotFoundError(f"Tracker config not found: {tracker_path}")
         if self.num_keypoints != 20 or self.gate_input_dim != 105:
             raise ValueError("The supplied checkpoints require 20 keypoints and 105 gate features")
+        if self.gate_velocity_mode != "robust_relative_central":
+            raise ValueError("The Baseline 3b checkpoint requires robust_relative_central velocity")
+        for name, window in (
+            ("gate_position_median_window", self.gate_position_median_window),
+            ("gate_scale_median_window", self.gate_scale_median_window),
+        ):
+            if window < 1 or window % 2 == 0:
+                raise ValueError(f"{name} must be a positive odd integer")
         weight_sum = self.pose_weight + self.classifier_weight + self.stroke_weight
         if abs(weight_sum - 1.0) > 1e-6:
             raise ValueError(f"Score weights must sum to one, got {weight_sum}")

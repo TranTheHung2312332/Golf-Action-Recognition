@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import tempfile
 import time
@@ -179,6 +180,110 @@ def _nearest_indices(times: np.ndarray, target_times: np.ndarray) -> np.ndarray:
     return np.where(choose_left, left, right)
 
 
+def _rolling_median(values: np.ndarray, window: int) -> np.ndarray:
+    radius = window // 2
+    result = np.empty_like(values, dtype=np.float32)
+    for frame_index in range(len(values)):
+        start = max(0, frame_index - radius)
+        end = min(len(values), frame_index + radius + 1)
+        result[frame_index] = np.median(values[start:end], axis=0)
+    return result
+
+
+def _robust_body_center(
+    sequence: np.ndarray, boxes: np.ndarray, config: PipelineConfig
+) -> np.ndarray:
+    centers = np.zeros((len(sequence), 2), dtype=np.float32)
+    for frame_index, frame in enumerate(sequence):
+        confidence = frame[:, 2]
+        if (
+            confidence[L_HIP] > config.gate_missing_confidence
+            and confidence[R_HIP] > config.gate_missing_confidence
+        ):
+            center = (frame[L_HIP, :2] + frame[R_HIP, :2]) / 2.0
+        elif confidence[L_HIP] > config.gate_missing_confidence:
+            center = frame[L_HIP, :2]
+        elif confidence[R_HIP] > config.gate_missing_confidence:
+            center = frame[R_HIP, :2]
+        else:
+            x1, y1, x2, y2 = boxes[frame_index]
+            if x2 > x1 and y2 > y1:
+                center = np.asarray([(x1 + x2) / 2.0, (y1 + y2) / 2.0], dtype=np.float32)
+            else:
+                visible = frame[: config.body_keypoints, :2][
+                    confidence[: config.body_keypoints] > config.gate_missing_confidence
+                ]
+                center = (
+                    visible.mean(axis=0)
+                    if len(visible)
+                    else np.zeros(2, dtype=np.float32)
+                )
+        centers[frame_index] = center
+    return centers
+
+
+def _robust_body_scale(
+    sequence: np.ndarray, boxes: np.ndarray, config: PipelineConfig
+) -> np.ndarray:
+    scales = np.ones(len(sequence), dtype=np.float32)
+    for frame_index, frame in enumerate(sequence):
+        confidence = frame[:, 2]
+        scale = 0.0
+        if (
+            confidence[L_SHOULDER] > config.gate_missing_confidence
+            and confidence[R_SHOULDER] > config.gate_missing_confidence
+        ):
+            scale = float(
+                np.linalg.norm(frame[L_SHOULDER, :2] - frame[R_SHOULDER, :2])
+            )
+        if (
+            scale <= 1e-6
+            and confidence[L_HIP] > config.gate_missing_confidence
+            and confidence[R_HIP] > config.gate_missing_confidence
+        ):
+            scale = 1.5 * float(np.linalg.norm(frame[L_HIP, :2] - frame[R_HIP, :2]))
+        if scale <= 1e-6:
+            x1, y1, x2, y2 = boxes[frame_index]
+            scale = math.sqrt(max(float((x2 - x1) * (y2 - y1)), 1.0))
+        scales[frame_index] = max(scale, 1e-6)
+    return np.maximum(
+        _rolling_median(scales, config.gate_scale_median_window),
+        1e-6,
+    )
+
+
+def _robust_relative_velocity(
+    sequence: np.ndarray,
+    boxes: np.ndarray,
+    original_confidence: np.ndarray,
+    config: PipelineConfig,
+) -> np.ndarray:
+    center = _robust_body_center(sequence, boxes, config)
+    scale = _robust_body_scale(sequence, boxes, config)
+    relative_xy = (sequence[:, :, :2] - center[:, None, :]) / scale[:, None, None]
+    relative_xy = np.clip(relative_xy, -10.0, 10.0)
+    relative_xy = _rolling_median(relative_xy, config.gate_position_median_window)
+
+    velocity = np.zeros_like(relative_xy, dtype=np.float32)
+    valid = np.zeros(original_confidence.shape, dtype=bool)
+    if len(relative_xy) > 1:
+        velocity[0] = (relative_xy[1] - relative_xy[0]) * config.gate_target_fps
+        velocity[-1] = (relative_xy[-1] - relative_xy[-2]) * config.gate_target_fps
+        valid[0] = (original_confidence[0] > 0.10) & (original_confidence[1] > 0.10)
+        valid[-1] = (original_confidence[-1] > 0.10) & (
+            original_confidence[-2] > 0.10
+        )
+    if len(relative_xy) > 2:
+        velocity[1:-1] = (relative_xy[2:] - relative_xy[:-2]) * (
+            config.gate_target_fps / 2.0
+        )
+        valid[1:-1] = (original_confidence[2:] > 0.10) & (
+            original_confidence[:-2] > 0.10
+        )
+    velocity *= valid[:, :, None]
+    return np.clip(velocity, -20.0, 20.0)
+
+
 def _collate_gate_samples(
     samples: list[tuple[np.ndarray, np.ndarray, np.ndarray]], config: PipelineConfig
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -197,6 +302,21 @@ def _collate_gate_samples(
         frame_mask[index, :count] = masks
         window_mask[index, :count] = True
     return x, frame_mask, window_mask
+
+
+def _keep_first_non_overlapping_candidates(
+    candidates: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Keep the earliest candidate whenever accepted output intervals overlap."""
+    ordered = sorted(candidates, key=lambda item: (item["start_seconds"], item["end_seconds"]))
+    kept: list[dict[str, Any]] = []
+    suppressed = 0
+    for candidate in ordered:
+        if kept and float(candidate["start_seconds"]) < float(kept[-1]["end_seconds"]):
+            suppressed += 1
+            continue
+        kept.append(candidate)
+    return kept, suppressed
 
 
 class GolfActionPipeline:
@@ -248,7 +368,10 @@ class GolfActionPipeline:
 
         gate_checkpoint = torch.load(self.gate_model_path, map_location=self.device, weights_only=True)
         expected_preprocess = {
-            "version": 2,
+            "version": 3,
+            "velocity_mode": self.config.gate_velocity_mode,
+            "position_median_window": self.config.gate_position_median_window,
+            "scale_median_window": self.config.gate_scale_median_window,
             "num_keypoints": self.config.num_keypoints,
             "body_keypoints": self.config.body_keypoints,
             "target_fps": self.config.gate_target_fps,
@@ -543,26 +666,37 @@ class GolfActionPipeline:
             nearest = _nearest_indices(times, target_times)
             arrays = [array[nearest] for array in arrays]
         keypoints, boxes, detection_confidence = arrays
-        keypoints = _interpolate_missing(
-            keypoints, self.config.gate_missing_confidence, fill_confidence=False
+        original_confidence = np.clip(keypoints[:, :, 2], 0.0, 1.0)
+        filled_keypoints = _interpolate_missing(
+            keypoints,
+            self.config.gate_missing_confidence,
+            fill_confidence=False,
         )
-        keypoints = _normalize_sequence(keypoints, self.config.body_keypoints, clip=True)
-        xy = keypoints[:, :, :2]
-        confidence = np.clip(keypoints[:, :, 2:3], 0.0, 1.0)
-        velocity = np.zeros_like(xy, dtype=np.float32)
-        if len(xy) > 1:
-            velocity[1:] = (xy[1:] - xy[:-1]) * self.config.gate_target_fps
-        velocity = np.clip(velocity, -20.0, 20.0)
+        normalized_keypoints = _normalize_sequence(
+            filled_keypoints, self.config.body_keypoints, clip=True
+        )
+        xy = normalized_keypoints[:, :, :2]
+        confidence = original_confidence[:, :, None]
+        velocity = _robust_relative_velocity(
+            filled_keypoints,
+            boxes,
+            original_confidence,
+            self.config,
+        )
         per_keypoint = np.concatenate([xy, confidence, velocity], axis=2).reshape(len(keypoints), -1)
-        width = np.maximum(boxes[:, 2] - boxes[:, 0], 0.0) / max(int(data["width"]), 1)
-        height = np.maximum(boxes[:, 3] - boxes[:, 1], 0.0) / max(int(data["height"]), 1)
+        width = np.clip(
+            (boxes[:, 2] - boxes[:, 0]) / max(float(data["width"]), 1.0), 0.0, 2.0
+        )
+        height = np.clip(
+            (boxes[:, 3] - boxes[:, 1]) / max(float(data["height"]), 1.0), 0.0, 2.0
+        )
         global_features = np.stack(
             [
                 width,
                 height,
                 width * height,
                 np.clip(detection_confidence, 0.0, 1.0),
-                (keypoints[:, : self.config.body_keypoints, 2] > 0.1).mean(axis=1),
+                (confidence[:, : self.config.body_keypoints, 0] > 0.1).mean(axis=1),
             ],
             axis=1,
         ).astype(np.float32)
@@ -636,7 +770,7 @@ class GolfActionPipeline:
             remaining = unassigned
         return clusters
 
-    def _select_candidates(self, tracks: list[Track]) -> list[dict[str, Any]]:
+    def _select_candidates(self, tracks: list[Track]) -> tuple[list[dict[str, Any]], int]:
         if self.config.strategy == "direct_gate":
             tracks = [
                 track
@@ -680,9 +814,12 @@ class GolfActionPipeline:
                 }
             )
         candidates.sort(key=lambda item: (item["start_seconds"], item["end_seconds"]))
+        suppressed_count = 0
+        if self.config.suppress_overlapping_candidates:
+            candidates, suppressed_count = _keep_first_non_overlapping_candidates(candidates)
         for index, candidate in enumerate(candidates):
             candidate["id"] = f"candidate_{index:03d}"
-        return candidates
+        return candidates, suppressed_count
 
     def process(self, video_path: Path) -> dict[str, Any]:
         video_path = Path(video_path).resolve()
@@ -710,7 +847,7 @@ class GolfActionPipeline:
             gate_seconds = time.perf_counter() - stage_started
 
         stage_started = time.perf_counter()
-        candidates = self._select_candidates(tracks)
+        candidates, overlap_suppressed_count = self._select_candidates(tracks)
         selection_seconds = time.perf_counter() - stage_started
         total_seconds = time.perf_counter() - total_started
         source_duration = int(data["n_frames"]) / float(data["fps"])
@@ -752,6 +889,7 @@ class GolfActionPipeline:
                 "tracks_before_duration_filter": len(all_tracks),
                 "tracks_after_duration_filter": len(tracks),
                 "candidate_count": len(candidates),
+                "overlap_suppressed_count": overlap_suppressed_count,
                 "timing_seconds": {
                     "pose_and_tracking": round(pose_seconds, 6),
                     "track_building": round(tracking_seconds, 6),

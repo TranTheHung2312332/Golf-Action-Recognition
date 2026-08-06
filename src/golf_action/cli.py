@@ -199,6 +199,7 @@ def _run_single(args: argparse.Namespace) -> int:
     diagnostics = result["diagnostics"]
     print(
         f"Hoàn tất: {diagnostics['candidate_count']} candidate(s), "
+        f"overlap suppressed={diagnostics['overlap_suppressed_count']}, "
         f"{diagnostics['timing_seconds']['total']:.2f}s, "
         f"RTF={diagnostics['real_time_factor']:.3f}"
     )
@@ -235,12 +236,16 @@ def _run_batch(args: argparse.Namespace) -> int:
                     "output": str(output_path),
                     "status": "success",
                     "candidate_count": diagnostics["candidate_count"],
+                    "overlap_suppressed_count": diagnostics[
+                        "overlap_suppressed_count"
+                    ],
                     "processing_seconds": diagnostics["timing_seconds"]["total"],
                     "real_time_factor": diagnostics["real_time_factor"],
                 }
             )
             print(
                 f"  -> {diagnostics['candidate_count']} candidate(s), "
+                f"overlap suppressed={diagnostics['overlap_suppressed_count']}, "
                 f"{diagnostics['timing_seconds']['total']:.2f}s, "
                 f"RTF={diagnostics['real_time_factor']:.3f}",
                 flush=True,

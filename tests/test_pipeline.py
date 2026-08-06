@@ -9,6 +9,8 @@ from golf_action.pipeline import (
     _nearest_indices,
     _normalize_sequence,
     _pad_or_trim,
+    _keep_first_non_overlapping_candidates,
+    _robust_relative_velocity,
 )
 
 
@@ -18,12 +20,17 @@ def test_selected_baseline3_defaults() -> None:
     assert config.device == "cuda:0"
     assert config.num_keypoints == 20
     assert config.gate_input_dim == 105
+    assert config.gate_velocity_mode == "robust_relative_central"
+    assert config.gate_position_median_window == 3
+    assert config.gate_scale_median_window == 5
     assert (config.pose_weight, config.classifier_weight, config.stroke_weight) == (
-        0.0,
+        0.1875,
+        0.5625,
         0.25,
-        0.75,
     )
-    assert config.score_threshold == 0.90
+    assert config.score_threshold == 0.80
+    assert np.isclose(config.direct_gate_threshold, 0.49907925724983215)
+    assert config.suppress_overlapping_candidates is True
 
 
 def test_direct_gate_preset() -> None:
@@ -65,3 +72,71 @@ def test_box_iou() -> None:
     first = np.asarray([0, 0, 10, 10], dtype=np.float32)
     second = np.asarray([5, 0, 15, 10], dtype=np.float32)
     assert np.isclose(_box_iou(first, second), 1 / 3)
+
+
+def _moving_pose() -> tuple[np.ndarray, np.ndarray]:
+    sequence = np.zeros((5, 20, 3), dtype=np.float32)
+    sequence[:, :, 2] = 1.0
+    sequence[:, 5, :2] = [-1.0, -1.0]
+    sequence[:, 6, :2] = [1.0, -1.0]
+    sequence[:, 11, :2] = [-1.0, 0.0]
+    sequence[:, 12, :2] = [1.0, 0.0]
+    boxes = np.tile(np.asarray([-2.0, -2.0, 2.0, 2.0], dtype=np.float32), (5, 1))
+    return sequence, boxes
+
+
+def test_baseline3b_velocity_is_invariant_to_camera_translation() -> None:
+    sequence, boxes = _moving_pose()
+    for frame_index in range(len(sequence)):
+        translation = np.asarray([3.0 * frame_index, 2.0 * frame_index], dtype=np.float32)
+        sequence[frame_index, :, :2] += translation
+        boxes[frame_index, [0, 2]] += translation[0]
+        boxes[frame_index, [1, 3]] += translation[1]
+    velocity = _robust_relative_velocity(
+        sequence,
+        boxes,
+        sequence[:, :, 2].copy(),
+        PipelineConfig(),
+    )
+    np.testing.assert_allclose(velocity, 0.0, atol=1e-6)
+
+
+def test_baseline3b_velocity_uses_central_difference_and_confidence_mask() -> None:
+    sequence, boxes = _moving_pose()
+    sequence[:, 0, 0] = np.arange(5, dtype=np.float32)
+    original_confidence = sequence[:, :, 2].copy()
+    velocity = _robust_relative_velocity(
+        sequence, boxes, original_confidence, PipelineConfig()
+    )
+    assert np.isclose(velocity[2, 0, 0], 5.0)
+
+    original_confidence[0, 0] = 0.0
+    masked = _robust_relative_velocity(
+        sequence, boxes, original_confidence, PipelineConfig()
+    )
+    assert masked[0, 0, 0] == 0.0
+    assert masked[1, 0, 0] == 0.0
+
+
+def test_candidate_overlap_keeps_first_interval_not_highest_score() -> None:
+    candidates = [
+        {"start_seconds": 4.766667, "end_seconds": 9.166667, "score": 0.99},
+        {"start_seconds": 0.066667, "end_seconds": 6.066667, "score": 0.80},
+        {"start_seconds": 10.0, "end_seconds": 12.0, "score": 0.90},
+    ]
+    kept, suppressed = _keep_first_non_overlapping_candidates(candidates)
+    assert suppressed == 1
+    assert [(item["start_seconds"], item["end_seconds"]) for item in kept] == [
+        (0.066667, 6.066667),
+        (10.0, 12.0),
+    ]
+
+
+def test_touching_candidate_boundaries_are_not_overlap() -> None:
+    candidates = [
+        {"start_seconds": 0.0, "end_seconds": 2.0},
+        {"start_seconds": 2.0, "end_seconds": 4.0},
+    ]
+    kept, suppressed = _keep_first_non_overlapping_candidates(candidates)
+    assert kept == candidates
+    assert suppressed == 0

@@ -147,6 +147,8 @@ Single mode nhận đúng một video và tạo đúng một JSON. `candidates: 
 
 Batch mode tạo một JSON cùng schema cho mỗi video và một `batch_summary.json` gồm input, output, status, số candidate, thời gian xử lý và RTF của từng file. Nếu hai video ở thư mục con có cùng tên, output tự thêm hash để không ghi đè.
 
+Sau bước score threshold, candidate được sắp theo thời gian. Nếu hai interval overlap, pipeline giữ candidate xuất hiện đầu tiên và bỏ candidate sau; các interval chỉ chạm biên hoặc không overlap vẫn được giữ. Số candidate bị bỏ được ghi tại `diagnostics.overlap_suppressed_count`.
+
 ## Cache
 
 Mọi cache mặc định nằm trong `runtime/cache/`. Cache key phụ thuộc vào:
@@ -167,4 +169,4 @@ python main.py single --help
 python main.py batch --help
 ```
 
-Pipeline mặc định dùng cấu hình chọn trên validation của `baseline_3.ipynb`: `0.25 × classifier_confidence + 0.75 × stroke_probability`, threshold `0.90`.
+Stroke gate dùng preprocessing của Baseline 3b (`stroke_v1_2`): tọa độ tương đối theo tâm/tỷ lệ cơ thể, rolling median vị trí 3 frame, rolling median scale 5 frame và central-difference velocity có confidence mask. Pipeline mặc định dùng cấu hình chọn trên validation của `baseline_3b.ipynb`: `0.1875 × pose_confidence + 0.5625 × classifier_confidence + 0.25 × stroke_probability`, threshold `0.80`. Direct-gate threshold là `0.49907925724983215`.
