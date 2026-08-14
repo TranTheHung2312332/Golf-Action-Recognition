@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 import tempfile
 import time
@@ -24,11 +23,19 @@ os.environ.setdefault("MPLCONFIGDIR", str(Path(tempfile.gettempdir()) / "golf-ac
 from ultralytics import YOLO
 
 from .config import PipelineConfig
-from .models import LSTMAttentionClassifier, StrokeMIL
+from .models import LSTMAttentionClassifier, SimCCPose20, StrokeMIL
 
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 CLASS_NAMES = ("swing", "putt")
+EXPECTED_KEYPOINTS = (
+    "nose", "left_eye", "right_eye", "left_ear", "right_ear",
+    "left_shoulder", "right_shoulder", "left_elbow", "right_elbow",
+    "left_wrist", "right_wrist", "left_hip", "right_hip", "left_knee",
+    "right_knee", "left_ankle", "right_ankle", "club_head", "club_tail", "ball",
+)
+IMAGENET_MEAN = np.asarray([0.485, 0.456, 0.406], dtype=np.float32)
+IMAGENET_STD = np.asarray([0.229, 0.224, 0.225], dtype=np.float32)
 L_SHOULDER, R_SHOULDER = 5, 6
 L_HIP, R_HIP = 11, 12
 
@@ -106,11 +113,11 @@ def _normalized_keypoint_jump(
     return float(distances.mean() / max(diagonal, 1e-9))
 
 
-def _interpolate_missing(sequence: np.ndarray, missing_confidence: float, fill_confidence: bool) -> np.ndarray:
+def _interpolate_missing(sequence: np.ndarray, keypoint_confidence: float) -> np.ndarray:
     filled = sequence.copy()
     target_index = np.arange(len(sequence))
     for keypoint_index in range(sequence.shape[1]):
-        valid = sequence[:, keypoint_index, 2] > missing_confidence
+        valid = sequence[:, keypoint_index, 2] >= keypoint_confidence
         if valid.sum() < 2:
             continue
         valid_index = np.flatnonzero(valid)
@@ -118,48 +125,65 @@ def _interpolate_missing(sequence: np.ndarray, missing_confidence: float, fill_c
             filled[:, keypoint_index, channel] = np.interp(
                 target_index, valid_index, sequence[valid_index, keypoint_index, channel]
             )
-    if fill_confidence:
-        filled[:, :, 2][sequence[:, :, 2] <= missing_confidence] = 0.3
+        filled[~valid, keypoint_index, 2] = 0.0
     return filled
 
 
-def _normalize_sequence(
-    sequence: np.ndarray, body_keypoints: int, clip: bool = False
-) -> np.ndarray:
+def _normalize_sequence(sequence: np.ndarray, keypoint_confidence: float = 0.01) -> np.ndarray:
     normalized = sequence.copy()
     for frame_index, frame in enumerate(sequence):
         confidence = frame[:, 2]
-        if confidence[L_HIP] > 0.1 and confidence[R_HIP] > 0.1:
+        visible = confidence >= keypoint_confidence
+        if visible[L_HIP] and visible[R_HIP]:
             center = (frame[L_HIP, :2] + frame[R_HIP, :2]) / 2
-        elif confidence[L_HIP] > 0.1:
+        elif visible[L_HIP]:
             center = frame[L_HIP, :2]
-        elif confidence[R_HIP] > 0.1:
+        elif visible[R_HIP]:
             center = frame[R_HIP, :2]
+        elif visible.any():
+            center = frame[visible, :2].mean(axis=0)
         else:
-            visible = confidence[:body_keypoints] > 0.1
-            center = (
-                frame[:body_keypoints][visible, :2].mean(axis=0)
-                if visible.any()
-                else np.zeros(2, dtype=np.float32)
-            )
+            center = np.zeros(2, dtype=np.float32)
 
-        if confidence[L_SHOULDER] > 0.1 and confidence[R_SHOULDER] > 0.1:
+        if visible[L_SHOULDER] and visible[R_SHOULDER]:
             scale = np.linalg.norm(frame[L_SHOULDER, :2] - frame[R_SHOULDER, :2])
-        elif clip:
-            visible = confidence[:body_keypoints] > 0.1
-            if visible.any():
-                visible_xy = frame[:body_keypoints][visible, :2]
-                scale = float(max((visible_xy.max(axis=0) - visible_xy.min(axis=0)).max(), 1.0))
-            else:
-                scale = 1.0
         else:
             scale = 1.0
         scale = max(float(scale), 1e-6)
-        normalized[frame_index, :, 0] = (frame[:, 0] - center[0]) / scale
-        normalized[frame_index, :, 1] = (frame[:, 1] - center[1]) / scale
-    if clip:
-        normalized[:, :, :2] = np.clip(normalized[:, :, :2], -10.0, 10.0)
+        normalized[frame_index, :, :2] = (frame[:, :2] - center) / scale
     return normalized
+
+
+def _linear_resample(
+    times: np.ndarray,
+    keypoints: np.ndarray,
+    target_fps: float,
+) -> np.ndarray | None:
+    if len(times) < 2:
+        return None
+    order = np.argsort(times)
+    source_times = np.asarray(times[order], dtype=np.float64)
+    source_keypoints = np.asarray(keypoints[order], dtype=np.float32)
+    source_times, unique_index = np.unique(source_times, return_index=True)
+    source_keypoints = source_keypoints[unique_index]
+    if len(source_times) < 2:
+        return None
+    duration = float(source_times[-1] - source_times[0])
+    target_count = max(2, int(round(duration * target_fps)))
+    target_times = np.linspace(source_times[0], source_times[-1], target_count)
+    right = np.clip(np.searchsorted(source_times, target_times, side="left"), 0, len(source_times) - 1)
+    left = np.clip(right - 1, 0, len(source_times) - 1)
+    denominator = source_times[right] - source_times[left]
+    weight = np.divide(
+        target_times - source_times[left],
+        denominator,
+        out=np.zeros_like(target_times),
+        where=denominator > 0,
+    ).astype(np.float32)
+    flat = source_keypoints.reshape(len(source_keypoints), -1)
+    return (
+        flat[left] * (1.0 - weight[:, None]) + flat[right] * weight[:, None]
+    ).reshape(target_count, source_keypoints.shape[1], source_keypoints.shape[2])
 
 
 def _pad_or_trim(sequence: np.ndarray, target_length: int) -> np.ndarray:
@@ -190,98 +214,79 @@ def _rolling_median(values: np.ndarray, window: int) -> np.ndarray:
     return result
 
 
-def _robust_body_center(
-    sequence: np.ndarray, boxes: np.ndarray, config: PipelineConfig
+def _bbox_normalized_xy(
+    keypoints: np.ndarray, boxes: np.ndarray, xy_clip: float
 ) -> np.ndarray:
-    centers = np.zeros((len(sequence), 2), dtype=np.float32)
-    for frame_index, frame in enumerate(sequence):
-        confidence = frame[:, 2]
-        if (
-            confidence[L_HIP] > config.gate_missing_confidence
-            and confidence[R_HIP] > config.gate_missing_confidence
-        ):
-            center = (frame[L_HIP, :2] + frame[R_HIP, :2]) / 2.0
-        elif confidence[L_HIP] > config.gate_missing_confidence:
-            center = frame[L_HIP, :2]
-        elif confidence[R_HIP] > config.gate_missing_confidence:
-            center = frame[R_HIP, :2]
-        else:
-            x1, y1, x2, y2 = boxes[frame_index]
-            if x2 > x1 and y2 > y1:
-                center = np.asarray([(x1 + x2) / 2.0, (y1 + y2) / 2.0], dtype=np.float32)
-            else:
-                visible = frame[: config.body_keypoints, :2][
-                    confidence[: config.body_keypoints] > config.gate_missing_confidence
-                ]
-                center = (
-                    visible.mean(axis=0)
-                    if len(visible)
-                    else np.zeros(2, dtype=np.float32)
-                )
-        centers[frame_index] = center
-    return centers
+    width = np.maximum(boxes[:, 2] - boxes[:, 0], 2.0)
+    height = np.maximum(boxes[:, 3] - boxes[:, 1], 2.0)
+    center_x = (boxes[:, 0] + boxes[:, 2]) / 2.0
+    center_y = (boxes[:, 1] + boxes[:, 3]) / 2.0
+    xy = np.empty_like(keypoints[:, :, :2], dtype=np.float32)
+    xy[:, :, 0] = (keypoints[:, :, 0] - center_x[:, None]) / (width[:, None] / 2.0)
+    xy[:, :, 1] = (keypoints[:, :, 1] - center_y[:, None]) / (height[:, None] / 2.0)
+    return np.clip(xy, -xy_clip, xy_clip)
 
 
-def _robust_body_scale(
-    sequence: np.ndarray, boxes: np.ndarray, config: PipelineConfig
+def _continuous_confidence_velocity(
+    smoothed_xy: np.ndarray,
+    confidence: np.ndarray,
+    target_fps: float,
+    velocity_clip: float,
 ) -> np.ndarray:
-    scales = np.ones(len(sequence), dtype=np.float32)
-    for frame_index, frame in enumerate(sequence):
-        confidence = frame[:, 2]
-        scale = 0.0
-        if (
-            confidence[L_SHOULDER] > config.gate_missing_confidence
-            and confidence[R_SHOULDER] > config.gate_missing_confidence
-        ):
-            scale = float(
-                np.linalg.norm(frame[L_SHOULDER, :2] - frame[R_SHOULDER, :2])
-            )
-        if (
-            scale <= 1e-6
-            and confidence[L_HIP] > config.gate_missing_confidence
-            and confidence[R_HIP] > config.gate_missing_confidence
-        ):
-            scale = 1.5 * float(np.linalg.norm(frame[L_HIP, :2] - frame[R_HIP, :2]))
-        if scale <= 1e-6:
-            x1, y1, x2, y2 = boxes[frame_index]
-            scale = math.sqrt(max(float((x2 - x1) * (y2 - y1)), 1.0))
-        scales[frame_index] = max(scale, 1e-6)
-    return np.maximum(
-        _rolling_median(scales, config.gate_scale_median_window),
-        1e-6,
+    velocity = np.zeros_like(smoothed_xy, dtype=np.float32)
+    weight = np.zeros_like(confidence, dtype=np.float32)
+    if len(smoothed_xy) > 1:
+        velocity[0] = (smoothed_xy[1] - smoothed_xy[0]) * target_fps
+        velocity[-1] = (smoothed_xy[-1] - smoothed_xy[-2]) * target_fps
+        weight[0] = np.sqrt(confidence[0] * confidence[1])
+        weight[-1] = np.sqrt(confidence[-1] * confidence[-2])
+    if len(smoothed_xy) > 2:
+        velocity[1:-1] = (smoothed_xy[2:] - smoothed_xy[:-2]) * (target_fps / 2.0)
+        weight[1:-1] = np.sqrt(
+            confidence[1:-1] * np.minimum(confidence[:-2], confidence[2:])
+        )
+    return np.clip(velocity * weight[:, :, None], -velocity_clip, velocity_clip)
+
+
+def _pose_crop_box(box: np.ndarray, config: PipelineConfig) -> np.ndarray:
+    x1, y1, x2, y2 = map(float, box)
+    center_x, center_y = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+    width = max((x2 - x1) * config.pose_crop_factor, 2.0)
+    height = max((y2 - y1) * config.pose_crop_factor, 2.0)
+    ratio = config.pose_input_width / config.pose_input_height
+    if width / height > ratio:
+        height = width / ratio
+    else:
+        width = height * ratio
+    return np.asarray(
+        [center_x - width / 2, center_y - height / 2, center_x + width / 2, center_y + height / 2],
+        dtype=np.float32,
     )
 
 
-def _robust_relative_velocity(
-    sequence: np.ndarray,
-    boxes: np.ndarray,
-    original_confidence: np.ndarray,
-    config: PipelineConfig,
-) -> np.ndarray:
-    center = _robust_body_center(sequence, boxes, config)
-    scale = _robust_body_scale(sequence, boxes, config)
-    relative_xy = (sequence[:, :, :2] - center[:, None, :]) / scale[:, None, None]
-    relative_xy = np.clip(relative_xy, -10.0, 10.0)
-    relative_xy = _rolling_median(relative_xy, config.gate_position_median_window)
+def _warp_pose_crop(rgb: np.ndarray, box: np.ndarray, config: PipelineConfig) -> np.ndarray:
+    x1, y1, x2, y2 = map(float, box)
+    scale_x = config.pose_input_width / (x2 - x1)
+    scale_y = config.pose_input_height / (y2 - y1)
+    matrix = np.asarray(
+        [[scale_x, 0, -x1 * scale_x], [0, scale_y, -y1 * scale_y]], dtype=np.float32
+    )
+    return cv2.warpAffine(
+        rgb,
+        matrix,
+        (config.pose_input_width, config.pose_input_height),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=(0, 0, 0),
+    )
 
-    velocity = np.zeros_like(relative_xy, dtype=np.float32)
-    valid = np.zeros(original_confidence.shape, dtype=bool)
-    if len(relative_xy) > 1:
-        velocity[0] = (relative_xy[1] - relative_xy[0]) * config.gate_target_fps
-        velocity[-1] = (relative_xy[-1] - relative_xy[-2]) * config.gate_target_fps
-        valid[0] = (original_confidence[0] > 0.10) & (original_confidence[1] > 0.10)
-        valid[-1] = (original_confidence[-1] > 0.10) & (
-            original_confidence[-2] > 0.10
-        )
-    if len(relative_xy) > 2:
-        velocity[1:-1] = (relative_xy[2:] - relative_xy[:-2]) * (
-            config.gate_target_fps / 2.0
-        )
-        valid[1:-1] = (original_confidence[2:] > 0.10) & (
-            original_confidence[:-2] > 0.10
-        )
-    velocity *= valid[:, :, None]
-    return np.clip(velocity, -20.0, 20.0)
+
+def _pose_to_image(points: np.ndarray, box: np.ndarray, config: PipelineConfig) -> np.ndarray:
+    x1, y1, x2, y2 = map(float, box)
+    result = points.copy().astype(np.float32)
+    result[:, 0] = x1 + result[:, 0] * (x2 - x1) / config.pose_input_width
+    result[:, 1] = y1 + result[:, 1] * (y2 - y1) / config.pose_input_height
+    return result
 
 
 def _collate_gate_samples(
@@ -320,10 +325,11 @@ def _keep_first_non_overlapping_candidates(
 
 
 class GolfActionPipeline:
-    """Reusable, model-resident Baseline 3 inference service."""
+    """Reusable, model-resident Baseline 3.2b inference service."""
 
     def __init__(
         self,
+        detector_model_path: Path,
         pose_model_path: Path,
         classifier_model_path: Path,
         gate_model_path: Path,
@@ -331,6 +337,7 @@ class GolfActionPipeline:
         cache_dir: Path,
         config: PipelineConfig | None = None,
     ) -> None:
+        self.detector_model_path = Path(detector_model_path).resolve()
         self.pose_model_path = Path(pose_model_path).resolve()
         self.classifier_model_path = Path(classifier_model_path).resolve()
         self.gate_model_path = Path(gate_model_path).resolve()
@@ -338,7 +345,12 @@ class GolfActionPipeline:
         self.cache_dir = Path(cache_dir).resolve()
         self.config = config or PipelineConfig()
         self.config.validate(self.tracker_path)
-        for path in (self.pose_model_path, self.classifier_model_path, self.gate_model_path):
+        for path in (
+            self.detector_model_path,
+            self.pose_model_path,
+            self.classifier_model_path,
+            self.gate_model_path,
+        ):
             if not path.is_file():
                 raise FileNotFoundError(f"Model checkpoint not found: {path}")
         if self.config.cache_enabled:
@@ -356,38 +368,101 @@ class GolfActionPipeline:
             )
         self.yolo_device: int | str = self.device.index or 0 if self.device.type == "cuda" else "cpu"
 
-        self.pose_model = YOLO(str(self.pose_model_path))
-        self.golfer_class = _golfer_class_id(self.pose_model)
+        self.detector_model = YOLO(str(self.detector_model_path))
+        self.golfer_class = _golfer_class_id(self.detector_model)
+
+        pose_checkpoint = torch.load(
+            self.pose_model_path, map_location="cpu", weights_only=True
+        )
+        pose_config = pose_checkpoint.get("config", {})
+        if list(pose_config.get("input_size", [])) != [
+            self.config.pose_input_width,
+            self.config.pose_input_height,
+        ]:
+            raise ValueError(
+                f"Pose input_size mismatch: {pose_config.get('input_size')}"
+            )
+        if list(pose_config.get("keypoints", [])) != list(EXPECTED_KEYPOINTS):
+            raise ValueError("Pose checkpoint keypoint order does not match the pipeline")
+        if pose_config.get("version") != self.config.pose_version:
+            raise ValueError(
+                f"Pose version mismatch: expected {self.config.pose_version}, "
+                f"got {pose_config.get('version')}"
+            )
+        self.pose_model = SimCCPose20(
+            num_keypoints=self.config.num_keypoints,
+            input_width=self.config.pose_input_width,
+            input_height=self.config.pose_input_height,
+            split_ratio=int(self.config.pose_split_ratio),
+        )
+        self.pose_model.load_state_dict(pose_checkpoint["model_state_dict"], strict=True)
+        self.pose_model.to(self.device).eval()
 
         classifier_checkpoint = torch.load(
             self.classifier_model_path, map_location=self.device, weights_only=True
         )
+        expected_classifier = {
+            "model_type": "lstm",
+            "keypoint_conf_threshold": self.config.keypoint_confidence,
+            "sequence_fps": self.config.classifier_target_fps,
+            "fixed_length": self.config.classifier_sequence_length,
+            "class_names": list(CLASS_NAMES),
+        }
+        actual_classifier = {
+            key: classifier_checkpoint.get(key) for key in expected_classifier
+        }
+        if actual_classifier != expected_classifier:
+            raise ValueError(
+                f"Classifier metadata mismatch. Expected {expected_classifier}, "
+                f"got {actual_classifier}"
+            )
         self.classifier = LSTMAttentionClassifier(input_dim=self.config.num_keypoints * 3)
         self.classifier.load_state_dict(classifier_checkpoint["model_state_dict"], strict=True)
         self.classifier.to(self.device).eval()
 
         gate_checkpoint = torch.load(self.gate_model_path, map_location=self.device, weights_only=True)
         expected_preprocess = {
-            "version": 3,
+            "version": 1,
+            "raw_cache_version": 1,
+            "pose_version": self.config.pose_version,
+            "coordinate_mode": self.config.gate_coordinate_mode,
+            "xy_clip": self.config.gate_xy_clip,
+            "confidence_mode": self.config.gate_confidence_mode,
             "velocity_mode": self.config.gate_velocity_mode,
             "position_median_window": self.config.gate_position_median_window,
-            "scale_median_window": self.config.gate_scale_median_window,
+            "velocity_clip": self.config.gate_velocity_clip,
             "num_keypoints": self.config.num_keypoints,
-            "body_keypoints": self.config.body_keypoints,
             "target_fps": self.config.gate_target_fps,
             "window_length": self.config.gate_window_length,
             "window_stride": self.config.gate_window_stride,
             "input_dim": self.config.gate_input_dim,
         }
         actual_preprocess = gate_checkpoint.get("preprocess_config", {})
-        if actual_preprocess != expected_preprocess:
+        actual_contract = {key: actual_preprocess.get(key) for key in expected_preprocess}
+        if actual_contract != expected_preprocess:
             raise ValueError(
-                f"Gate preprocessing mismatch. Expected {expected_preprocess}, got {actual_preprocess}"
+                f"Gate preprocessing mismatch. Expected {expected_preprocess}, got {actual_contract}"
             )
-        gate_model_config = dict(gate_checkpoint["model_config"])
-        self.gate = StrokeMIL(
-            **gate_model_config, window_length=self.config.gate_window_length
+        self.gate_confidence_q90 = np.asarray(
+            actual_preprocess.get("confidence_q90"), dtype=np.float32
         )
+        if (
+            self.gate_confidence_q90.shape != (self.config.num_keypoints,)
+            or not np.isfinite(self.gate_confidence_q90).all()
+            or (self.gate_confidence_q90 <= 0).any()
+        ):
+            raise ValueError("Gate confidence_q90 must contain one positive value per keypoint")
+        selected_threshold = float(gate_checkpoint.get("selected_threshold", float("nan")))
+        if not np.isfinite(selected_threshold):
+            raise ValueError("Gate checkpoint has no valid selected_threshold")
+        if not np.isclose(selected_threshold, self.config.direct_gate_threshold):
+            raise ValueError(
+                f"Direct-gate threshold mismatch: checkpoint={selected_threshold}, "
+                f"config={self.config.direct_gate_threshold}"
+            )
+        self.direct_gate_threshold = selected_threshold
+        gate_model_config = dict(gate_checkpoint["model_config"])
+        self.gate = StrokeMIL(**gate_model_config)
         self.gate.load_state_dict(gate_checkpoint["model_state_dict"], strict=True)
         self.gate.to(self.device).eval()
 
@@ -399,13 +474,17 @@ class GolfActionPipeline:
         payload = {
             "version": CACHE_VERSION,
             "video": fingerprint(video_path),
+            "detector": fingerprint(self.detector_model_path),
             "pose": fingerprint(self.pose_model_path),
             "tracker": fingerprint(self.tracker_path),
-            "pose_confidence": self.config.pose_confidence,
-            "pose_low_confidence": self.config.pose_low_confidence,
-            "pose_image_size": self.config.pose_image_size,
-            "target_fps": self.config.target_fps,
+            "detector_confidence": self.config.detector_confidence,
+            "detector_low_confidence": self.config.detector_low_confidence,
+            "detector_image_size": self.config.detector_image_size,
+            "tracking_target_fps": self.config.tracking_target_fps,
             "num_keypoints": self.config.num_keypoints,
+            "pose_version": self.config.pose_version,
+            "pose_input_size": [self.config.pose_input_width, self.config.pose_input_height],
+            "pose_crop_factor": self.config.pose_crop_factor,
         }
         return hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -446,19 +525,74 @@ class GolfActionPipeline:
         if not np.isfinite(fps) or fps <= 0 or n_frames <= 0 or width <= 0 or height <= 0:
             raise RuntimeError(f"Invalid video metadata: {video_path}")
 
-        track_stride = min(n_frames, max(1, int(np.ceil(fps / self.config.target_fps))))
+        track_stride = min(
+            n_frames, max(1, int(np.ceil(fps / self.config.tracking_target_fps)))
+        )
         frames: list[int] = []
         track_ids: list[int] = []
         detection_confidences: list[float] = []
         boxes: list[np.ndarray] = []
         keypoints: list[np.ndarray] = []
-        results = self.pose_model.track(
+        pending_crops: list[np.ndarray] = []
+        pending_meta: list[tuple[int, int, float, np.ndarray, np.ndarray]] = []
+        simcc_fp32_fallback_batches = 0
+
+        def flush_pose_batch() -> None:
+            nonlocal simcc_fp32_fallback_batches
+            if not pending_crops:
+                return
+            tensor = torch.from_numpy(
+                np.stack(pending_crops).astype(np.float32, copy=False)
+            ).to(self.device)
+            with torch.inference_mode(), torch.autocast(
+                device_type="cuda",
+                dtype=torch.float16,
+                enabled=self.device.type == "cuda",
+            ):
+                x_logits, y_logits = self.pose_model(tensor)
+            if not (torch.isfinite(x_logits).all() and torch.isfinite(y_logits).all()):
+                # Older CUDA GPUs can overflow in Transformer attention under FP16.
+                # Re-run only the affected batch in CUDA FP32 to preserve valid output.
+                with torch.inference_mode():
+                    x_logits, y_logits = self.pose_model(tensor.float())
+                simcc_fp32_fallback_batches += 1
+            if not (torch.isfinite(x_logits).all() and torch.isfinite(y_logits).all()):
+                raise RuntimeError("SimCC produced NaN/Inf logits in both FP16 and FP32")
+            px = F.softmax(x_logits.float(), dim=-1)
+            py = F.softmax(y_logits.float(), dim=-1)
+            score_x, index_x = px.max(dim=-1)
+            score_y, index_y = py.max(dim=-1)
+            pose_xy = torch.stack(
+                [
+                    index_x.float() / self.config.pose_split_ratio,
+                    index_y.float() / self.config.pose_split_ratio,
+                ],
+                dim=-1,
+            ).cpu().numpy()
+            pose_scores = torch.sqrt(score_x * score_y).cpu().numpy()
+            for current_xy, current_scores, meta in zip(
+                pose_xy, pose_scores, pending_meta
+            ):
+                frame_index, track_id, det_conf, det_box, crop_box = meta
+                image_xy = _pose_to_image(current_xy, crop_box, self.config)
+                current_pose = np.concatenate(
+                    [image_xy, np.clip(current_scores, 0.0, 1.0)[:, None]], axis=1
+                ).astype(np.float32)
+                frames.append(frame_index)
+                track_ids.append(track_id)
+                detection_confidences.append(det_conf)
+                boxes.append(det_box)
+                keypoints.append(current_pose)
+            pending_crops.clear()
+            pending_meta.clear()
+
+        results = self.detector_model.track(
             source=str(video_path),
             stream=True,
             persist=False,
             tracker=str(self.tracker_path),
-            conf=self.config.pose_low_confidence,
-            imgsz=self.config.pose_image_size,
+            conf=self.config.detector_low_confidence,
+            imgsz=self.config.detector_image_size,
             classes=[self.golfer_class],
             device=self.yolo_device,
             vid_stride=track_stride,
@@ -469,8 +603,6 @@ class GolfActionPipeline:
                 result.boxes is None
                 or len(result.boxes) == 0
                 or result.boxes.id is None
-                or result.keypoints is None
-                or result.keypoints.xy is None
             ):
                 continue
             confidence = result.boxes.conf.detach().cpu().numpy().astype(np.float32)
@@ -478,32 +610,30 @@ class GolfActionPipeline:
             ids = result.boxes.id.detach().cpu().numpy().astype(np.int32)
             xyxy = result.boxes.xyxy.detach().cpu().numpy().astype(np.float32)
             valid = np.where(
-                (classes == self.golfer_class) & (confidence >= self.config.pose_confidence)
+                (classes == self.golfer_class)
+                & (confidence >= self.config.detector_confidence)
             )[0]
             if len(valid) == 0:
                 continue
             best = int(valid[np.argmax(confidence[valid])])
-            xy = result.keypoints.xy.detach().cpu().numpy().astype(np.float32)[best]
-            if result.keypoints.conf is None:
-                keypoint_confidence = np.zeros(len(xy), dtype=np.float32)
-            else:
-                keypoint_confidence = (
-                    result.keypoints.conf.detach().cpu().numpy().astype(np.float32)[best]
-                )
-            if len(xy) < self.config.num_keypoints:
-                pad = self.config.num_keypoints - len(xy)
-                xy = np.pad(xy, ((0, pad), (0, 0)))
-                keypoint_confidence = np.pad(keypoint_confidence, (0, pad))
-            frames.append(min((processed_index + 1) * track_stride - 1, n_frames - 1))
-            track_ids.append(int(ids[best]))
-            detection_confidences.append(float(confidence[best]))
-            boxes.append(xyxy[best])
-            keypoints.append(
-                np.concatenate(
-                    [xy[: self.config.num_keypoints], keypoint_confidence[: self.config.num_keypoints, None]],
-                    axis=1,
+            detector_box = xyxy[best].copy()
+            crop_box = _pose_crop_box(detector_box, self.config)
+            rgb = cv2.cvtColor(result.orig_img, cv2.COLOR_BGR2RGB)
+            crop = _warp_pose_crop(rgb, crop_box, self.config).astype(np.float32) / 255.0
+            crop = (crop - IMAGENET_MEAN) / IMAGENET_STD
+            pending_crops.append(np.ascontiguousarray(crop.transpose(2, 0, 1)))
+            pending_meta.append(
+                (
+                    min((processed_index + 1) * track_stride - 1, n_frames - 1),
+                    int(ids[best]),
+                    float(confidence[best]),
+                    detector_box,
+                    crop_box,
                 )
             )
+            if len(pending_crops) >= self.config.pose_batch_size:
+                flush_pose_batch()
+        flush_pose_batch()
         return {
             "fps": np.asarray(fps, dtype=np.float32),
             "n_frames": np.asarray(n_frames, dtype=np.int32),
@@ -517,6 +647,13 @@ class GolfActionPipeline:
             "boxes_xyxy": np.asarray(boxes, dtype=np.float32).reshape(-1, 4),
             "keypoints": np.asarray(keypoints, dtype=np.float32).reshape(
                 -1, self.config.num_keypoints, 3
+            ),
+            "pose_version": np.asarray(self.config.pose_version),
+            "detector_version": np.asarray("pose_v1_bbox"),
+            "keypoint_score_mode": np.asarray("simcc_raw"),
+            "cache_version": np.asarray(CACHE_VERSION, dtype=np.int32),
+            "simcc_fp32_fallback_batches": np.asarray(
+                simcc_fp32_fallback_batches, dtype=np.int32
             ),
         }
 
@@ -618,12 +755,13 @@ class GolfActionPipeline:
         end = min(float(times[-1]), track.end_time + self.config.classifier_context_seconds)
         mask = (times >= start) & (times <= end)
         source_times, source_keypoints = times[mask], keypoints[mask]
-        target_times = np.arange(start, end + 1e-9, 1.0 / self.config.target_fps)
-        if len(target_times) == 0:
-            target_times = np.asarray([(start + end) / 2], dtype=np.float32)
-        sequence = source_keypoints[_nearest_indices(source_times, target_times)]
-        sequence = _interpolate_missing(sequence, 0.01, fill_confidence=True)
-        sequence = _normalize_sequence(sequence, self.config.body_keypoints)
+        sequence = _linear_resample(
+            source_times, source_keypoints, self.config.classifier_target_fps
+        )
+        if sequence is None:
+            raise ValueError(f"Track {track.uid} has fewer than two pose observations")
+        sequence = _interpolate_missing(sequence, self.config.keypoint_confidence)
+        sequence = _normalize_sequence(sequence, self.config.keypoint_confidence)
         return _pad_or_trim(sequence, self.config.classifier_sequence_length).astype(np.float32)
 
     @torch.inference_mode()
@@ -666,24 +804,22 @@ class GolfActionPipeline:
             nearest = _nearest_indices(times, target_times)
             arrays = [array[nearest] for array in arrays]
         keypoints, boxes, detection_confidence = arrays
-        original_confidence = np.clip(keypoints[:, :, 2], 0.0, 1.0)
-        filled_keypoints = _interpolate_missing(
-            keypoints,
-            self.config.gate_missing_confidence,
-            fill_confidence=False,
+        xy = _rolling_median(
+            _bbox_normalized_xy(keypoints, boxes, self.config.gate_xy_clip),
+            self.config.gate_position_median_window,
         )
-        normalized_keypoints = _normalize_sequence(
-            filled_keypoints, self.config.body_keypoints, clip=True
+        confidence = np.clip(
+            keypoints[:, :, 2] / self.gate_confidence_q90[None, :], 0.0, 1.0
+        ).astype(np.float32)
+        velocity = _continuous_confidence_velocity(
+            xy,
+            confidence,
+            self.config.gate_target_fps,
+            self.config.gate_velocity_clip,
         )
-        xy = normalized_keypoints[:, :, :2]
-        confidence = original_confidence[:, :, None]
-        velocity = _robust_relative_velocity(
-            filled_keypoints,
-            boxes,
-            original_confidence,
-            self.config,
-        )
-        per_keypoint = np.concatenate([xy, confidence, velocity], axis=2).reshape(len(keypoints), -1)
+        per_keypoint = np.concatenate(
+            [xy, confidence[:, :, None], velocity], axis=2
+        ).reshape(len(keypoints), -1)
         width = np.clip(
             (boxes[:, 2] - boxes[:, 0]) / max(float(data["width"]), 1.0), 0.0, 2.0
         )
@@ -696,11 +832,17 @@ class GolfActionPipeline:
                 height,
                 width * height,
                 np.clip(detection_confidence, 0.0, 1.0),
-                (confidence[:, : self.config.body_keypoints, 0] > 0.1).mean(axis=1),
+                confidence[:, : self.config.body_keypoints].mean(axis=1),
             ],
             axis=1,
         ).astype(np.float32)
         features = np.concatenate([per_keypoint.astype(np.float32), global_features], axis=1)
+        if features.shape[1] != self.config.gate_input_dim:
+            raise RuntimeError(
+                f"Gate feature dimension {features.shape[1]} != {self.config.gate_input_dim}"
+            )
+        if not np.isfinite(features).all():
+            raise RuntimeError("Gate features contain NaN/Inf")
         length = len(features)
         if length <= self.config.gate_window_length:
             windows = np.zeros(
@@ -775,7 +917,7 @@ class GolfActionPipeline:
             tracks = [
                 track
                 for track in tracks
-                if track.stroke_probability >= self.config.direct_gate_threshold
+                if track.stroke_probability >= self.direct_gate_threshold
             ]
         candidates = []
         for cluster_start, cluster_end, members in self._clusters(tracks):
@@ -876,6 +1018,7 @@ class GolfActionPipeline:
                     ),
                 },
                 "models": {
+                    "detector": str(self.detector_model_path),
                     "pose": str(self.pose_model_path),
                     "classifier": str(self.classifier_model_path),
                     "stroke_gate": str(self.gate_model_path),
@@ -886,6 +1029,9 @@ class GolfActionPipeline:
             "diagnostics": {
                 "cache_hit": cache_hit,
                 "pose_observations": len(data["frames"]),
+                "simcc_fp32_fallback_batches": int(
+                    data.get("simcc_fp32_fallback_batches", np.asarray(0))
+                ),
                 "tracks_before_duration_filter": len(all_tracks),
                 "tracks_after_duration_filter": len(tracks),
                 "candidate_count": len(candidates),

@@ -25,7 +25,10 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
         help="Thư mục chung chứa cache/ và outputs/ (mặc định: runtime)",
     )
     parser.add_argument(
-        "--pose-model", type=Path, default=PROJECT_ROOT / "models/pose/best.pt"
+        "--detector-model", type=Path, default=PROJECT_ROOT / "models/pose/yolo/best.pt"
+    )
+    parser.add_argument(
+        "--pose-model", type=Path, default=PROJECT_ROOT / "models/pose/simcc/best.pt"
     )
     parser.add_argument(
         "--classifier-model", type=Path, default=PROJECT_ROOT / "models/clf/best.pt"
@@ -37,7 +40,7 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
         "--tracker", type=Path, default=PROJECT_ROOT / "configs/bytetrack_10fps.yaml"
     )
     parser.add_argument(
-        "--strategy", choices=("score_fusion", "direct_gate"), default="score_fusion"
+        "--strategy", choices=("score_fusion", "direct_gate"), default="direct_gate"
     )
     parser.add_argument(
         "--device",
@@ -55,7 +58,7 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python main.py",
-        description="Golf scene extraction và phân loại swing/putt bằng Baseline 3.",
+        description="Golf scene extraction và phân loại swing/putt bằng Baseline 3.2b.",
     )
     subparsers = parser.add_subparsers(dest="mode", required=True)
 
@@ -123,6 +126,7 @@ def _build_pipeline(args: argparse.Namespace) -> GolfActionPipeline:
         cache_enabled=not args.no_cache,
     ).with_strategy(args.strategy)
     return GolfActionPipeline(
+        detector_model_path=args.detector_model,
         pose_model_path=args.pose_model,
         classifier_model_path=args.classifier_model,
         gate_model_path=args.gate_model,

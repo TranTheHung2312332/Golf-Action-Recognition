@@ -5,41 +5,55 @@ import numpy as np
 from golf_action.config import PipelineConfig
 from golf_action.pipeline import (
     Track,
+    _bbox_normalized_xy,
     _box_iou,
+    _continuous_confidence_velocity,
+    _linear_resample,
     _nearest_indices,
     _normalize_sequence,
     _pad_or_trim,
     _keep_first_non_overlapping_candidates,
-    _robust_relative_velocity,
+    _rolling_median,
 )
 
 
-def test_selected_baseline3_defaults() -> None:
+def test_selected_baseline32b_defaults() -> None:
     config = PipelineConfig()
-    assert config.strategy == "score_fusion"
+    assert config.strategy == "direct_gate"
     assert config.device == "cuda:0"
     assert config.num_keypoints == 20
     assert config.gate_input_dim == 105
-    assert config.gate_velocity_mode == "robust_relative_central"
+    assert config.keypoint_confidence == 0.01
+    assert config.classifier_target_fps == 20.0
+    assert config.gate_velocity_mode == "bbox_normalized_central_continuous_confidence"
     assert config.gate_position_median_window == 3
-    assert config.gate_scale_median_window == 5
     assert (config.pose_weight, config.classifier_weight, config.stroke_weight) == (
-        0.1875,
-        0.5625,
-        0.25,
+        0.0,
+        1.0,
+        0.0,
     )
-    assert config.score_threshold == 0.80
-    assert np.isclose(config.direct_gate_threshold, 0.49907925724983215)
+    assert config.score_threshold == 0.85
+    assert np.isclose(config.direct_gate_threshold, 0.4518553614616394)
     assert config.suppress_overlapping_candidates is True
 
 
 def test_direct_gate_preset() -> None:
     config = PipelineConfig().with_strategy("direct_gate")
-    assert config.score_threshold == 0.75
+    assert config.score_threshold == 0.85
     assert (config.pose_weight, config.classifier_weight, config.stroke_weight) == (
-        0.5,
-        0.5,
         0.0,
+        1.0,
+        0.0,
+    )
+
+
+def test_score_fusion_preset() -> None:
+    config = PipelineConfig().with_strategy("score_fusion")
+    assert config.score_threshold == 0.90
+    assert (config.pose_weight, config.classifier_weight, config.stroke_weight) == (
+        0.1875,
+        0.5625,
+        0.25,
     )
 
 
@@ -63,7 +77,7 @@ def test_normalization_centers_visible_hips() -> None:
     sequence[0, 12] = [14.0, 20.0, 1.0]
     sequence[0, 5] = [10.0, 10.0, 1.0]
     sequence[0, 6] = [14.0, 10.0, 1.0]
-    normalized = _normalize_sequence(sequence, body_keypoints=17)
+    normalized = _normalize_sequence(sequence)
     np.testing.assert_allclose(normalized[0, 11, :2], [-0.5, 0.0])
     np.testing.assert_allclose(normalized[0, 12, :2], [0.5, 0.0])
 
@@ -85,37 +99,50 @@ def _moving_pose() -> tuple[np.ndarray, np.ndarray]:
     return sequence, boxes
 
 
-def test_baseline3b_velocity_is_invariant_to_camera_translation() -> None:
+def _gate_velocity(sequence: np.ndarray, boxes: np.ndarray, confidence: np.ndarray) -> np.ndarray:
+    config = PipelineConfig()
+    xy = _rolling_median(
+        _bbox_normalized_xy(sequence, boxes, config.gate_xy_clip),
+        config.gate_position_median_window,
+    )
+    return _continuous_confidence_velocity(
+        xy, confidence, config.gate_target_fps, config.gate_velocity_clip
+    )
+
+
+def test_baseline32b_velocity_is_invariant_to_camera_translation() -> None:
     sequence, boxes = _moving_pose()
     for frame_index in range(len(sequence)):
         translation = np.asarray([3.0 * frame_index, 2.0 * frame_index], dtype=np.float32)
         sequence[frame_index, :, :2] += translation
         boxes[frame_index, [0, 2]] += translation[0]
         boxes[frame_index, [1, 3]] += translation[1]
-    velocity = _robust_relative_velocity(
-        sequence,
-        boxes,
-        sequence[:, :, 2].copy(),
-        PipelineConfig(),
-    )
+    velocity = _gate_velocity(sequence, boxes, sequence[:, :, 2].copy())
     np.testing.assert_allclose(velocity, 0.0, atol=1e-6)
 
 
-def test_baseline3b_velocity_uses_central_difference_and_confidence_mask() -> None:
+def test_baseline32b_velocity_uses_central_difference_and_continuous_confidence() -> None:
     sequence, boxes = _moving_pose()
     sequence[:, 0, 0] = np.arange(5, dtype=np.float32)
     original_confidence = sequence[:, :, 2].copy()
-    velocity = _robust_relative_velocity(
-        sequence, boxes, original_confidence, PipelineConfig()
-    )
+    velocity = _gate_velocity(sequence, boxes, original_confidence)
     assert np.isclose(velocity[2, 0, 0], 5.0)
 
     original_confidence[0, 0] = 0.0
-    masked = _robust_relative_velocity(
-        sequence, boxes, original_confidence, PipelineConfig()
-    )
+    masked = _gate_velocity(sequence, boxes, original_confidence)
     assert masked[0, 0, 0] == 0.0
     assert masked[1, 0, 0] == 0.0
+
+
+def test_classifier_resample_is_linear_at_20_fps() -> None:
+    times = np.asarray([0.0, 0.2], dtype=np.float32)
+    keypoints = np.zeros((2, 20, 3), dtype=np.float32)
+    keypoints[0, :, 0] = 0.0
+    keypoints[1, :, 0] = 3.0
+    resampled = _linear_resample(times, keypoints, target_fps=20.0)
+    assert resampled is not None
+    assert len(resampled) == 4
+    np.testing.assert_allclose(resampled[:, 0, 0], [0.0, 1.0, 2.0, 3.0])
 
 
 def test_candidate_overlap_keeps_first_interval_not_highest_score() -> None:

@@ -3,6 +3,38 @@ from __future__ import annotations
 import torch
 from torch import nn
 from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
+from torchvision.models import resnet18
+
+
+class SimCCPose20(nn.Module):
+    """ResNet-18 SimCC model used by the pose v1.2 checkpoint."""
+
+    def __init__(
+        self,
+        num_keypoints: int = 20,
+        input_width: int = 288,
+        input_height: int = 384,
+        split_ratio: int = 2,
+    ) -> None:
+        super().__init__()
+        base = resnet18(weights=None)
+        self.backbone = nn.Sequential(*list(base.children())[:-2])
+        self.kpt_conv = nn.Conv2d(512, num_keypoints, 1)
+        token_count = (input_height // 32) * (input_width // 32)
+        self.token_proj = nn.Sequential(
+            nn.Linear(token_count, 256), nn.LayerNorm(256), nn.GELU()
+        )
+        layer = nn.TransformerEncoderLayer(
+            256, 4, 512, dropout=0.0, activation="gelu", batch_first=True
+        )
+        self.mixer = nn.TransformerEncoder(layer, 2)
+        self.x_head = nn.Linear(256, input_width * split_ratio)
+        self.y_head = nn.Linear(256, input_height * split_ratio)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        tokens = self.kpt_conv(self.backbone(x)).flatten(2)
+        tokens = self.mixer(self.token_proj(tokens))
+        return self.x_head(tokens), self.y_head(tokens)
 
 
 class LSTMAttentionClassifier(nn.Module):
@@ -58,11 +90,9 @@ class StrokeMIL(nn.Module):
         num_heads: int = 4,
         dropout: float = 0.3,
         mil_temperature: float = 0.5,
-        window_length: int = 64,
     ) -> None:
         super().__init__()
         self.mil_temperature = mil_temperature
-        self.window_length = window_length
         self.input_proj = nn.Sequential(
             nn.Linear(input_dim, projection_dim), nn.ReLU(inplace=True), nn.Dropout(dropout)
         )
@@ -95,7 +125,7 @@ class StrokeMIL(nn.Module):
         packed = pack_padded_sequence(projected, lengths, batch_first=True, enforce_sorted=False)
         packed_output, _ = self.lstm(packed)
         output, _ = pad_packed_sequence(
-            packed_output, batch_first=True, total_length=self.window_length
+            packed_output, batch_first=True, total_length=windows.size(1)
         )
         attended, _ = self.attention(
             output, output, output, key_padding_mask=~frame_mask, need_weights=False
@@ -112,8 +142,10 @@ class StrokeMIL(nn.Module):
         self, x: torch.Tensor, frame_mask: torch.Tensor, window_mask: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         batch_size, max_windows, _, _ = x.shape
-        valid_logits = self.encode_windows(x[window_mask], frame_mask[window_mask])
-        window_logits = x.new_full((batch_size, max_windows), -1e4)
+        valid_logits = self.encode_windows(x[window_mask], frame_mask[window_mask]).float()
+        window_logits = torch.full(
+            (batch_size, max_windows), -1e4, device=x.device, dtype=torch.float32
+        )
         window_logits[window_mask] = valid_logits
         mil_weights = torch.softmax(window_logits / self.mil_temperature, dim=1)
         return torch.sum(mil_weights * window_logits, dim=1), window_logits
