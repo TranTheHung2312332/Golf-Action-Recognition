@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import numpy as np
+import torch
 
 from golf_action.config import PipelineConfig
+from golf_action.models import TCNTransformerMIL
 from golf_action.pipeline import (
     Track,
     _bbox_normalized_xy,
@@ -17,9 +19,9 @@ from golf_action.pipeline import (
 )
 
 
-def test_selected_baseline32b_defaults() -> None:
+def test_selected_baseline32c_defaults() -> None:
     config = PipelineConfig()
-    assert config.strategy == "direct_gate"
+    assert config.strategy == "score_fusion"
     assert config.device == "cuda:0"
     assert config.num_keypoints == 20
     assert config.gate_input_dim == 105
@@ -27,13 +29,10 @@ def test_selected_baseline32b_defaults() -> None:
     assert config.classifier_target_fps == 20.0
     assert config.gate_velocity_mode == "bbox_normalized_central_continuous_confidence"
     assert config.gate_position_median_window == 3
-    assert (config.pose_weight, config.classifier_weight, config.stroke_weight) == (
-        0.0,
-        1.0,
-        0.0,
-    )
-    assert config.score_threshold == 0.85
-    assert np.isclose(config.direct_gate_threshold, 0.4518553614616394)
+    assert config.gate_architecture == "tcn_transformer_mil_v1"
+    assert (config.pose_weight, config.classifier_weight, config.stroke_weight) == (0.0, 0.75, 0.25)
+    assert config.score_threshold == 0.90
+    assert np.isclose(config.direct_gate_threshold, 0.30061304569244385)
     assert config.suppress_overlapping_candidates is True
 
 
@@ -51,10 +50,22 @@ def test_score_fusion_preset() -> None:
     config = PipelineConfig().with_strategy("score_fusion")
     assert config.score_threshold == 0.90
     assert (config.pose_weight, config.classifier_weight, config.stroke_weight) == (
-        0.1875,
-        0.5625,
+        0.0,
+        0.75,
         0.25,
     )
+
+
+def test_tcn_transformer_mil_handles_multiple_masked_windows() -> None:
+    gate = TCNTransformerMIL()
+    x = torch.zeros((2, 2, 64, 105), dtype=torch.float32)
+    frame_mask = torch.ones((2, 2, 64), dtype=torch.bool)
+    window_mask = torch.tensor([[True, False], [True, True]])
+    track_logits, window_logits = gate(x, frame_mask, window_mask)
+    assert track_logits.shape == (2,)
+    assert window_logits.shape == (2, 2)
+    assert torch.isfinite(track_logits).all()
+    assert window_logits[0, 1] == -1e4
 
 
 def test_nearest_indices_chooses_earlier_on_tie() -> None:

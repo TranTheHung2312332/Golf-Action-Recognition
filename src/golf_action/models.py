@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 from torchvision.models import resnet18
@@ -149,3 +150,118 @@ class StrokeMIL(nn.Module):
         window_logits[window_mask] = valid_logits
         mil_weights = torch.softmax(window_logits / self.mil_temperature, dim=1)
         return torch.sum(mil_weights * window_logits, dim=1), window_logits
+
+
+class ResidualTemporalBlock(nn.Module):
+    """Masked residual dilated TCN block used by the gate v1.4 checkpoint."""
+
+    def __init__(self, dim: int, dilation: int, dropout: float) -> None:
+        super().__init__()
+        self.conv = nn.Conv1d(
+            dim,
+            dim,
+            kernel_size=3,
+            dilation=dilation,
+            padding=dilation,
+        )
+        self.pointwise = nn.Conv1d(dim, dim, kernel_size=1)
+        self.dropout = nn.Dropout(dropout)
+        self.norm = nn.LayerNorm(dim)
+
+    def forward(self, x: torch.Tensor, frame_mask: torch.Tensor) -> torch.Tensor:
+        residual = x
+        y = self.conv(x.transpose(1, 2))
+        y = F.gelu(y)
+        y = self.dropout(y)
+        y = self.pointwise(y).transpose(1, 2)
+        y = self.dropout(y)
+        y = self.norm(residual + y)
+        return y * frame_mask.unsqueeze(-1).to(y.dtype)
+
+
+class TCNTransformerMIL(nn.Module):
+    """TCN + Transformer MIL stroke gate from Baseline 3.2c / gate v1.4."""
+
+    def __init__(
+        self,
+        input_dim: int = 105,
+        d_model: int = 192,
+        tcn_dilations: tuple[int, ...] = (1, 2, 4),
+        tcn_dropout: float = 0.15,
+        transformer_layers: int = 2,
+        transformer_heads: int = 6,
+        transformer_ffn: int = 384,
+        transformer_dropout: float = 0.15,
+        pool_hidden: int = 96,
+        window_length: int = 64,
+        mil_temperature: float = 0.8,
+    ) -> None:
+        super().__init__()
+        self.mil_temperature = float(mil_temperature)
+        self.window_length = int(window_length)
+        self.input_proj = nn.Sequential(
+            nn.Linear(input_dim, d_model), nn.GELU(), nn.LayerNorm(d_model)
+        )
+        self.tcn = nn.ModuleList(
+            ResidualTemporalBlock(d_model, int(dilation), tcn_dropout)
+            for dilation in tcn_dilations
+        )
+        self.position = nn.Parameter(torch.zeros(1, window_length, d_model))
+        nn.init.trunc_normal_(self.position, std=0.02)
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=transformer_heads,
+            dim_feedforward=transformer_ffn,
+            dropout=transformer_dropout,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.transformer = nn.TransformerEncoder(
+            encoder_layer,
+            num_layers=transformer_layers,
+            norm=nn.LayerNorm(d_model),
+            enable_nested_tensor=False,
+        )
+        self.temporal_score = nn.Sequential(
+            nn.Linear(d_model, pool_hidden), nn.Tanh(), nn.Linear(pool_hidden, 1)
+        )
+        self.window_classifier = nn.Sequential(
+            nn.Linear(d_model, pool_hidden),
+            nn.GELU(),
+            nn.Dropout(transformer_dropout),
+            nn.Linear(pool_hidden, 1),
+        )
+
+    def encode_windows(
+        self, windows: torch.Tensor, frame_mask: torch.Tensor
+    ) -> torch.Tensor:
+        mask_f = frame_mask.unsqueeze(-1).to(windows.dtype)
+        x = self.input_proj(windows) * mask_f
+        for block in self.tcn:
+            x = block(x, frame_mask)
+        x = (x + self.position[:, : x.size(1)]) * mask_f
+        x = self.transformer(x, src_key_padding_mask=~frame_mask)
+        x = x * mask_f
+        temporal_logits = self.temporal_score(x).squeeze(-1)
+        temporal_logits = temporal_logits.masked_fill(
+            ~frame_mask, torch.finfo(temporal_logits.dtype).min
+        )
+        temporal_weights = torch.softmax(temporal_logits.float(), dim=1).to(x.dtype)
+        pooled = torch.sum(x * temporal_weights.unsqueeze(-1), dim=1)
+        return self.window_classifier(pooled).squeeze(-1)
+
+    def forward(
+        self, x: torch.Tensor, frame_mask: torch.Tensor, window_mask: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        batch_size, max_windows = x.shape[:2]
+        valid_logits = self.encode_windows(
+            x[window_mask], frame_mask[window_mask]
+        ).float()
+        window_logits = torch.full(
+            (batch_size, max_windows), -1e4, dtype=torch.float32, device=x.device
+        )
+        window_logits[window_mask] = valid_logits
+        mil_weights = torch.softmax(window_logits / self.mil_temperature, dim=1)
+        track_logits = torch.sum(mil_weights * window_logits, dim=1)
+        return track_logits, window_logits

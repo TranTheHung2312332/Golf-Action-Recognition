@@ -1,6 +1,6 @@
 # Golf action pipeline
 
-Pipeline production của **Baseline 3.2b**: nhận video chunk, tìm scene có cú đánh hợp lệ và trả nhãn `swing` hoặc `putt` kèm timestamp và confidence. Cấu hình mặc định là **direct gate** vì kết quả end-to-end trên test ổn định hơn score fusion.
+Pipeline production của **Baseline 3.2c**: nhận video chunk, tìm scene có cú đánh hợp lệ và trả nhãn `swing` hoặc `putt` kèm timestamp và confidence. Cấu hình mặc định là **score fusion** từ validation, đạt E2E F1 `0.859574` trên test của notebook.
 
 ## Pipeline
 
@@ -10,19 +10,19 @@ video
   -> SimCC20 pose v1.2 (20 keypoint)
   -> track stitching + duration filter
   -> LSTM swing/putt classifier (linear resample 20 FPS, 64 frame)
-  -> stroke gate v1.3
-  -> direct gate + classifier threshold
+  -> TCN-Transformer MIL stroke gate v1.4
+  -> score fusion
   -> loại candidate overlap, giữ candidate xuất hiện đầu tiên
   -> JSON / MP4 clips
 ```
 
-Các thay đổi chính so với Baseline 3b:
+Các thay đổi chính ở Baseline 3.2c:
 
 - YOLO chỉ dùng bbox và track ID; pose được dự đoán riêng bằng SimCC20.
 - Classifier dùng linear interpolation ở 20 FPS và keypoint threshold `0.01`.
-- Stroke gate dùng tọa độ chuẩn hóa theo bbox, confidence hiệu chỉnh theo `q90` của từng joint và central-difference velocity liên tục có confidence weight.
+- Stroke gate v1.4 thay LSTM-attention MIL v1.3 bằng TCN dilated residual blocks kết hợp Transformer encoder và MIL pooling. Feature contract giữ nguyên: tọa độ chuẩn hóa theo bbox, confidence hiệu chỉnh theo `q90` của từng joint và central-difference velocity liên tục có confidence weight.
 - Checkpoint metadata được kiểm tra khi khởi tạo; pipeline dừng ngay nếu model và preprocessing không cùng contract.
-- Direct gate là mặc định: gate threshold lấy từ checkpoint (`0.4518553615`), sau đó dùng classifier confidence threshold `0.85`.
+- Score fusion là mặc định: `0.75 × classifier_confidence + 0.25 × stroke_probability`, threshold `0.90`. Direct gate vẫn khả dụng để so sánh, với gate threshold từ checkpoint v1.4 (`0.3006130457`).
 - Nếu hai candidate đầu ra overlap, chỉ candidate có thời điểm bắt đầu sớm hơn được giữ lại.
 
 ## Cấu trúc dự án
@@ -42,10 +42,11 @@ Các thay đổi chính so với Baseline 3b:
 │   │   ├── yolo/best.pt       # detector/tracker
 │   │   └── simcc/best.pt      # SimCC20 pose v1.2
 │   ├── clf/best.pt             # LSTM swing/putt
-│   └── stroke_gate/best.pt     # stroke gate v1.3
+│   └── stroke_gate/best.pt     # TCN-Transformer MIL stroke gate v1.4
 ├── notebooks/
 │   ├── baseline_2_2.ipynb
-│   └── baseline_3_2b.ipynb
+│   ├── baseline_3_2b.ipynb
+│   └── baseline_3_2c.ipynb
 ├── runtime/
 │   ├── cache/
 │   └── outputs/
@@ -116,8 +117,8 @@ Batch tạo một JSON cho mỗi video và `batch_summary.json`. Các định d�
 --classifier-model models/clf/best.pt
 --gate-model models/stroke_gate/best.pt
 --tracker configs/bytetrack_10fps.yaml
---strategy direct_gate       mặc định, cấu hình production đã chọn
---strategy score_fusion      cấu hình so sánh từ Baseline 3.2b
+--strategy score_fusion      mặc định, cấu hình production Baseline 3.2c
+--strategy direct_gate       cấu hình so sánh với gate v1.4
 --runtime-dir runtime        chứa chung cache/ và outputs/
 --device cuda:0
 --no-cache
@@ -128,10 +129,10 @@ Hai preset từ notebook:
 
 | Strategy | Gate | Score | Threshold |
 |---|---:|---|---:|
-| `direct_gate` (mặc định) | `stroke_probability >= 0.4518553615` | `classifier_confidence` | `0.85` |
-| `score_fusion` | không lọc trực tiếp | `0.1875 × pose + 0.5625 × classifier + 0.25 × stroke` | `0.90` |
+| `score_fusion` (mặc định) | không lọc trực tiếp | `0.75 × classifier + 0.25 × stroke` | `0.90` |
+| `direct_gate` | `stroke_probability >= 0.3006130457` | `classifier_confidence` | `0.85` |
 
-Direct gate đạt test end-to-end precision `0.8899`, recall `0.7823`, F1 `0.8326`. Score fusion đạt precision cao hơn (`0.9381`) nhưng recall thấp hơn (`0.7339`) và F1 `0.8235`; vì vậy repo chọn direct gate theo quyết định triển khai.
+Score fusion v1.4 đạt test end-to-end precision `0.909910`, recall `0.814516`, F1 `0.859574`. Direct gate v1.4 đạt precision `0.862069`, recall `0.806452`, F1 `0.833333`; vì vậy repo chọn score fusion.
 
 CPU chỉ nên dùng để debug:
 
@@ -151,7 +152,7 @@ Single mode nhận đúng một video và tạo một JSON. `candidates: []` là
     "duration_seconds": 31.933333
   },
   "pipeline": {
-    "strategy": "direct_gate",
+    "strategy": "score_fusion",
     "device": "cuda:0",
     "models": {
       "detector": ".../models/pose/yolo/best.pt",
@@ -166,9 +167,9 @@ Single mode nhận đúng một video và tạo một JSON. `candidates: []` là
       "start_seconds": 0.066667,
       "end_seconds": 6.066667,
       "label": "swing",
-      "score": 0.99988532,
+      "score": 0.99960934,
       "classifier_confidence": 0.99988532,
-      "stroke_probability": 0.968876
+      "stroke_probability": 0.99878138
     }
   ],
   "diagnostics": {
@@ -190,7 +191,7 @@ Cache stage detector/tracking/pose nằm trong `runtime/cache/`. Cache key phụ
 - detector confidence/image size/tracking FPS;
 - SimCC version, input size và crop factor.
 
-Thay video, model hoặc preprocessing sẽ tự vô hiệu hóa cache cũ. Classifier và stroke gate luôn chạy lại, nên cập nhật hai checkpoint này không cần xóa pose cache thủ công.
+Thay video, detector, pose model hoặc preprocessing sẽ tự vô hiệu hóa cache cũ. Classifier và stroke gate luôn chạy lại, nên cập nhật checkpoint gate v1.4 không cần xóa pose cache thủ công.
 
 ## Kiểm thử
 

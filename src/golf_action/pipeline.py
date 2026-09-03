@@ -23,7 +23,7 @@ os.environ.setdefault("MPLCONFIGDIR", str(Path(tempfile.gettempdir()) / "golf-ac
 from ultralytics import YOLO
 
 from .config import PipelineConfig
-from .models import LSTMAttentionClassifier, SimCCPose20, StrokeMIL
+from .models import LSTMAttentionClassifier, SimCCPose20, TCNTransformerMIL
 
 
 CACHE_VERSION = 2
@@ -325,7 +325,7 @@ def _keep_first_non_overlapping_candidates(
 
 
 class GolfActionPipeline:
-    """Reusable, model-resident Baseline 3.2b inference service."""
+    """Reusable, model-resident Baseline 3.2c inference service."""
 
     def __init__(
         self,
@@ -421,6 +421,11 @@ class GolfActionPipeline:
         self.classifier.to(self.device).eval()
 
         gate_checkpoint = torch.load(self.gate_model_path, map_location=self.device, weights_only=True)
+        if gate_checkpoint.get("architecture") != self.config.gate_architecture:
+            raise ValueError(
+                f"Gate architecture mismatch: expected {self.config.gate_architecture}, "
+                f"got {gate_checkpoint.get('architecture')}"
+            )
         expected_preprocess = {
             "version": 1,
             "raw_cache_version": 1,
@@ -462,7 +467,15 @@ class GolfActionPipeline:
             )
         self.direct_gate_threshold = selected_threshold
         gate_model_config = dict(gate_checkpoint["model_config"])
-        self.gate = StrokeMIL(**gate_model_config)
+        if gate_model_config.get("input_dim") != self.config.gate_input_dim:
+            raise ValueError(
+                f"Gate model input_dim mismatch: {gate_model_config.get('input_dim')}"
+            )
+        if gate_model_config.get("window_length") != self.config.gate_window_length:
+            raise ValueError(
+                "Gate model window_length does not match the preprocessing contract"
+            )
+        self.gate = TCNTransformerMIL(**gate_model_config)
         self.gate.load_state_dict(gate_checkpoint["model_state_dict"], strict=True)
         self.gate.to(self.device).eval()
 

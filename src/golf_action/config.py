@@ -10,7 +10,7 @@ Strategy = Literal["score_fusion", "direct_gate"]
 
 @dataclass(frozen=True, slots=True)
 class PipelineConfig:
-    """Inference settings copied from the selected Baseline 3.2b experiment."""
+    """Inference settings copied from the selected Baseline 3.2c experiment."""
 
     detector_confidence: float = 0.20
     detector_low_confidence: float = 0.10
@@ -49,13 +49,14 @@ class PipelineConfig:
     gate_position_median_window: int = 3
     gate_velocity_clip: float = 20.0
     gate_batch_size: int = 48
-    direct_gate_threshold: float = 0.4518553614616394
+    gate_architecture: str = "tcn_transformer_mil_v1"
+    direct_gate_threshold: float = 0.30061304569244385
 
-    strategy: Strategy = "direct_gate"
-    score_threshold: float = 0.85
+    strategy: Strategy = "score_fusion"
+    score_threshold: float = 0.90
     pose_weight: float = 0.0
-    classifier_weight: float = 1.0
-    stroke_weight: float = 0.0
+    classifier_weight: float = 0.75
+    stroke_weight: float = 0.25
     suppress_overlapping_candidates: bool = True
     device: str = "cuda:0"
     cache_enabled: bool = True
@@ -77,8 +78,8 @@ class PipelineConfig:
         else:
             values.update(
                 score_threshold=0.90,
-                pose_weight=0.1875,
-                classifier_weight=0.5625,
+                pose_weight=0.00,
+                classifier_weight=0.75,
                 stroke_weight=0.25,
             )
         return type(self)(**values)
@@ -91,7 +92,9 @@ class PipelineConfig:
         if self.num_keypoints != 20 or self.gate_input_dim != 105:
             raise ValueError("The supplied checkpoints require 20 keypoints and 105 gate features")
         if self.gate_velocity_mode != "bbox_normalized_central_continuous_confidence":
-            raise ValueError("The Baseline 3.2b checkpoint requires continuous bbox-normalized velocity")
+            raise ValueError("The Baseline 3.2c checkpoint requires continuous bbox-normalized velocity")
+        if self.gate_architecture != "tcn_transformer_mil_v1":
+            raise ValueError("The Baseline 3.2c checkpoint requires tcn_transformer_mil_v1")
         if self.gate_position_median_window < 1 or self.gate_position_median_window % 2 == 0:
             raise ValueError("gate_position_median_window must be a positive odd integer")
         weight_sum = self.pose_weight + self.classifier_weight + self.stroke_weight

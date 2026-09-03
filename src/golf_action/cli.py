@@ -40,7 +40,7 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
         "--tracker", type=Path, default=PROJECT_ROOT / "configs/bytetrack_10fps.yaml"
     )
     parser.add_argument(
-        "--strategy", choices=("score_fusion", "direct_gate"), default="direct_gate"
+        "--strategy", choices=("score_fusion", "direct_gate"), default="score_fusion"
     )
     parser.add_argument(
         "--device",
@@ -58,7 +58,7 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python main.py",
-        description="Golf scene extraction và phân loại swing/putt bằng Baseline 3.2b.",
+        description="Golf scene extraction và phân loại swing/putt bằng Baseline 3.2c.",
     )
     subparsers = parser.add_subparsers(dest="mode", required=True)
 
